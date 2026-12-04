@@ -1,15 +1,75 @@
+# Nav2 configuration for an Ackermann-steered rectangular vehicle (ROS 2 Humble).
+#   Size: 0.8 m long x 0.6 m wide, base_link assumed at the geometric centre.
+#   Minimum turning radius: 1.2 m  -> cannot rotate in place, cannot follow sharp corners.
+# Plugin / parameter names were checked against the installed Humble packages
+# (nav2_regulated_pure_pursuit_controller, nav2_smac_planner plugin XML + libraries).
+
 controller_server:
   ros__parameters:
     controller_frequency: 20.0
+    controller_plugins: ["FollowPath"]
     FollowPath:
-      plugin: 
+      plugin: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+      # --- speed ---
+      desired_linear_vel: 0.5              # same limit as Module B
+      # --- lookahead: longer = smoother but cuts corners; scaled with speed ---
+      lookahead_dist: 0.8
+      min_lookahead_dist: 0.6              # never chase a point so close it demands a turn tighter than 1.2 m
+      max_lookahead_dist: 1.5
+      lookahead_time: 1.5                  # lookahead = v * 1.5 s, clamped to [min, max]
+      use_velocity_scaled_lookahead_dist: true
+      use_interpolation: true              # interpolate the carrot between path points -> less jitter
+      # --- ACKERMANN: no turning on the spot ---
+      use_rotate_to_heading: false         # rotate-to-heading would command v=0, w!=0: impossible for a car
+      allow_reversing: false               # consistent with the forward-only DUBIN planner below
+      # --- regulated (smooth) speed ---
+      use_regulated_linear_velocity_scaling: true
+      regulated_linear_scaling_min_radius: 2.0   # start slowing on curves tighter than 2 m (before the 1.2 m limit)
+      regulated_linear_scaling_min_speed: 0.15
+      use_cost_regulated_linear_velocity_scaling: true   # slow down near obstacles
+      approach_velocity_scaling_dist: 0.6  # ease into the goal
+      min_approach_linear_velocity: 0.05
+      # --- safety ---
+      use_collision_detection: true
+      max_allowed_time_to_collision_up_to_carrot: 1.0
+      transform_tolerance: 0.1
 
 planner_server:
   ros__parameters:
+    planner_plugins: ["GridBased"]
     GridBased:
-      plugin: 
+      plugin: "nav2_smac_planner/SmacPlannerHybrid"   # Hybrid-A*: searches over (x, y, heading)
+      motion_model_for_search: "DUBIN"     # forward-only car model (REEDS_SHEPP would allow reversing)
+      minimum_turning_radius: 1.2          # metres — the vehicle's physical limit
+      allow_unknown: false                 # never plan through unexplored space
+      tolerance: 0.25
+      downsample_costmap: false
+      angle_quantization_bins: 72          # 5 deg heading resolution
+      analytic_expansion_ratio: 3.5        # try Dubins shot-to-goal often -> faster, smooth endings
+      analytic_expansion_max_length: 3.0
+      max_iterations: 1000000
+      max_planning_time: 5.0
+      non_straight_penalty: 1.2            # prefer straight segments -> fewer steering changes
+      change_penalty: 0.0
+      cost_penalty: 2.0                    # keep away from obstacles
+      retrospective_penalty: 0.015
+      lookup_table_size: 20.0
+      cache_obstacle_heuristic: false
+      smooth_path: true
 
 local_costmap:
   local_costmap:
     ros__parameters:
-      robot_radius: 0.22
+      # Exact rectangle instead of a circle (robot_radius: 0.22 removed — it was both the
+      # wrong shape and far too small: the real half-diagonal is 0.5 m).
+      # Nav2 expects this as a string. Order: front-left, front-right, rear-right, rear-left.
+      footprint: "[[0.4, 0.3], [0.4, -0.3], [-0.4, -0.3], [-0.4, 0.3]]"
+      footprint_padding: 0.01
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      # Smac Hybrid-A* collision-checks the full oriented footprint on the GLOBAL costmap,
+      # so the same rectangle is needed here too (otherwise plans would assume a 0.22 m circle).
+      footprint: "[[0.4, 0.3], [0.4, -0.3], [-0.4, -0.3], [-0.4, 0.3]]"
+      footprint_padding: 0.01

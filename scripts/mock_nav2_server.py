@@ -5,6 +5,8 @@ import yaml
 import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from nav2_msgs.action import FollowWaypoints
 from geometry_msgs.msg import PolygonStamped, Point32, PoseStamped
 from visualization_msgs.msg import Marker, MarkerArray
@@ -31,6 +33,13 @@ class MockNav2Server(Node):
         self.marker_pub = self.create_publisher(MarkerArray, '/nav2_visual_markers', 10)
         self.pose_pub = self.create_publisher(PoseStamped, '/simulated_nav_pose', 10)
 
+        # FIX: execute_callback runs a blocking time.sleep() loop. On the original
+        # single-threaded executor that loop starved every other callback, so (1) cancel
+        # requests were not processed until the whole mission finished (is_cancel_requested
+        # never became True -> /pause_nav abort impossible) and (2) the footprint timer
+        # froze during motion. A reentrant group + MultiThreadedExecutor (see main) lets the
+        # cancel service and the footprint timer run in parallel with the execute loop.
+        self.cb_group = ReentrantCallbackGroup()
         self._action_server = ActionServer(
             self,
             FollowWaypoints,
@@ -38,8 +47,9 @@ class MockNav2Server(Node):
             execute_callback=self.execute_callback,
             goal_callback=self.goal_callback,
             cancel_callback=self.cancel_callback,
+            callback_group=self.cb_group,
         )
-        self.timer = self.create_timer(0.2, self.publish_footprint)
+        self.timer = self.create_timer(0.2, self.publish_footprint, callback_group=self.cb_group)
         self.rx, self.ry = 0.0, 0.0
 
     def publish_footprint(self):
@@ -102,9 +112,18 @@ class MockNav2Server(Node):
 def main():
     rclpy.init()
     node = MockNav2Server()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    executor = MultiThreadedExecutor(num_threads=4)   # FIX: was rclpy.spin(node) (single thread)
+    executor.add_node(node)
+    try:
+        executor.spin()
+    except KeyboardInterrupt:  # clean Ctrl-C (no traceback)
+        pass
+    try:
+        executor.shutdown()
+        node.destroy_node()
+    except (Exception, KeyboardInterrupt):  # 2nd SIGINT forwarded by ros2 launch
+        pass
+    rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

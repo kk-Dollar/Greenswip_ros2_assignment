@@ -27,6 +27,14 @@
 | B-2 | First watchdog design: 0.4 s timeout checked at 20 Hz, described as "within 0.5 s". | Measured 450 ms last-frame → zero: compliant but only 50 ms margin, which scheduling jitter during screen recording could exceed. | Recorded `/cmd_vel` arrival times. Lowered timeout to 0.3 s → measured 350 ms. |
 | B-3 | Initial shutdown code called `node.publish_stop()` in `finally` after Ctrl-C. | Ctrl-C produced a `KeyboardInterrupt` traceback inside `destroy_node()` (rclpy had already started shutting down). | Seen in launch output; guarded shutdown with `try/except (Exception, KeyboardInterrupt)` + `rclpy.try_shutdown()`. |
 
+### Module C
+| # | Issue | What actually happened | How it was caught / verified |
+|---|---|---|---|
+| C-1 | Common generated Simple Commander code starts with `navigator.waitUntilNav2Active()` (as in Nav2 tutorials). | Reading the installed `robot_navigator.py`: it polls `amcl/get_state` then `bt_navigator/get_state` in an unbounded loop. The mock provides neither → infinite hang. Not called; `followWaypoints()` already waits for the action server. | Source inspection of `/opt/ros/humble/.../nav2_simple_commander/robot_navigator.py`. |
+| C-2 | AI flagged a *suspected* concurrency problem in the provided `mock_nav2_server.py` while reading it. | Confirmed by experiment: abort did nothing (robot reached all 3 waypoints, result SUCCEEDED, `cancelTask()` blocked 3.9 s). Single-threaded executor starved by `time.sleep()` in `execute_callback`. | Timestamped logs of server + commander with `/pause_nav` published 3.5 s into the mission; re-test after fix: cancel in 72 ms, result CANCELED in 174 ms. |
+| C-3 | Plugin names are easy to hallucinate (`::` vs `/`, wrong package names). | Verified in the installed plugin XML: RPP registers as `nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController`, Smac Hybrid as `nav2_smac_planner/SmacPlannerHybrid`; parameter names checked with `strings` on the installed libraries; costmap parses `footprint` with `makeFootprintFromString` (string format). | `grep` on `/opt/ros/humble/share/*/…xml`, `strings` on `.so` files. |
+| C-4 | First version of the Ctrl-C cleanup (`executor.shutdown(); node.destroy_node()` after catching one `KeyboardInterrupt`). | Still printed a traceback: `ros2 launch` forwards a second SIGINT that lands inside `destroy_node()`. | Launch output; guarded cleanup, then checked all three launch files shut down with 0 tracebacks. |
+
 ## 4. How runtime errors were isolated and verified
 
 ### Module A — method
@@ -48,3 +56,11 @@
    publishes `/manual_override` True at t = 5 s and False at t = 7 s, lets the video end.
 3. **Checked each requirement numerically** from the recording: max |v|/|ω|, ω inside deadband, v during hard turns,
    override latency and all-zero during override, last-frame → zero latency.
+
+### Module C — method
+1. Read the mock server before running it to know which topics/actions it uses and what it logs.
+2. Ran the **unmodified** mock with the completed commander and published `/pause_nav` mid-run, with timestamped logs
+   from both processes → proved the abort was impossible, not a commander bug.
+3. Fixed the executor model, re-ran the identical experiment, and measured cancel latency; also counted footprint
+   positions published during motion with a small subscriber.
+4. Ran a full mission without pause to confirm the success path still works (all 3 waypoints, SUCCEEDED).

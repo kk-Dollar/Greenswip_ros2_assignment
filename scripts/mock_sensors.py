@@ -73,7 +73,10 @@ def main():
         rclpy.spin(node)
     except KeyboardInterrupt:  # clean Ctrl-C (no traceback)
         pass
-    node.destroy_node()
+    try:
+        node.destroy_node()
+    except (Exception, KeyboardInterrupt):  # 2nd SIGINT forwarded by ros2 launch
+        pass
     rclpy.try_shutdown()
 
 

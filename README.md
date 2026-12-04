@@ -7,7 +7,7 @@ Robotics Software & AI Intern assignment. Three modules, all running on lightwei
 |---|---|---|
 | A | robot_localization EKF + TF tree diagnosis | ✅ |
 | B | Vision → `/cmd_vel` with deadband, turn slow-down, manual override, 0.5 s watchdog | ✅ |
-| C | Nav2 (RPP + Smac Hybrid-A*) config for an Ackermann vehicle + Simple Commander with `/pause_nav` abort | in progress |
+| C | Nav2 (RPP + Smac Hybrid-A*) config for an Ackermann vehicle + Simple Commander with `/pause_nav` abort | ✅ |
 
 AI-assisted workflow and every AI mistake found: [`DEBUG_LOG.md`](DEBUG_LOG.md).
 
@@ -31,7 +31,8 @@ source /opt/ros/humble/setup.bash
 
 ## Repository layout
 ```
-scripts/   mock_sensors.py, vision_control_starter.py, nav2_commander_task.py, mock_nav2_server.py
+scripts/   mock_sensors.py (fixed), vision_control_starter.py (completed),
+           nav2_commander_task.py (completed), mock_nav2_server.py (concurrency fix)
 config/    ekf.yaml (fixed), ekf_buggy.yaml (original), nav2_params_snippet.yaml
 launch/    module_a.launch.py, module_b.launch.py, module_c.launch.py
 rviz/      RViz2 configs per module
@@ -124,8 +125,63 @@ frame → HSV mask (green) → centroid cx → error e = (cx − W/2)/(W/2) ∈ 
 
 ---
 
+## Module C — Nav2 configuration & Simple Commander interrupt
+
+### Run
+```bash
+ros2 launch launch/module_c.launch.py          # mock Nav2 server + map->odom static TF + RViz2
+# terminal 2 — start the 3-waypoint mission (~7.5 s, 2.5 s per waypoint in the mock)
+python3 scripts/nav2_commander_task.py
+# terminal 3 — abort mid-run
+ros2 topic pub --once /pause_nav std_msgs/msg/Bool "{data: true}"
+```
+On startup the mock server logs the configuration it parsed:
+```
+Active Planner: nav2_smac_planner/SmacPlannerHybrid
+Active Controller: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
+Active Footprint: [[0.4, 0.3], [0.4, -0.3], [-0.4, -0.3], [-0.4, 0.3]]
+```
+RViz2 (fixed frame `map`): orange rectangle = `/local_costmap/published_footprint`, green spheres =
+`/nav2_visual_markers` (waypoints), blue arrow = `/simulated_nav_pose`.
+
+### `config/nav2_params_snippet.yaml` — tuning logic
+Plugin and parameter names were checked against the installed Humble plugin XML/libraries.
+
+| Constraint | Setting | Why |
+|---|---|---|
+| Ackermann, 1.2 m min turning radius | `SmacPlannerHybrid`, `motion_model_for_search: DUBIN`, `minimum_turning_radius: 1.2` | Hybrid-A* searches (x, y, θ) with car-like motion primitives, so every path is drivable. (Stock Humble NavFn plans grid paths assuming in-place rotation) |
+| Don't traverse unknown space | `allow_unknown: false` | |
+| Cannot rotate in place | RPP `use_rotate_to_heading: false` | Rotate-to-heading commands v = 0, ω ≠ 0 — physically impossible for a car |
+| Forward-only, consistent with planner | `allow_reversing: false` | DUBIN plans never contain reverse segments |
+| Smooth tracking | velocity-scaled lookahead (1.5 s, clamped 0.6–1.5 m), `use_interpolation: true` | Longer lookahead = smoother steering; min 0.6 m avoids demanding curvature tighter than the vehicle can achieve |
+| Slow in curves / near obstacles | `use_regulated_linear_velocity_scaling` (min radius 2.0 m), cost-regulated scaling, approach scaling | Speed is reduced before the 1.2 m physical limit is reached |
+| Rectangular footprint | `footprint: "[[0.4, 0.3], [0.4, -0.3], [-0.4, -0.3], [-0.4, 0.3]]"` (string, as Nav2 expects); `robot_radius: 0.22` removed | The old circle was the wrong shape and too small (true half-diagonal = 0.5 m). Also set on the **global** costmap, because Smac Hybrid collision-checks the oriented footprint there |
+| Speed limit | `desired_linear_vel: 0.5` | Same limit as Module B |
+
+### `scripts/nav2_commander_task.py`
+- Builds 3 `PoseStamped` goals in `map`: (2, 0, 0°) → (4, 2, 90°) → (2, 4, 180°), spaced so consecutive headings
+  are reachable with a 1.2 m turning radius; sends them with `BasicNavigator.followWaypoints()`.
+- Subscribes to `/pause_nav` **on the BasicNavigator node**, so the callback runs every time `isTaskComplete()` spins it.
+  The callback logs a warning and sets a flag; the main loop calls `cancelTask()` (which spins the node itself — calling
+  it from inside a callback would be a nested spin). Final `TaskResult` is reported.
+- Does **not** call `waitUntilNav2Active()`: in the installed source it loops forever until `amcl/get_state` and
+  `bt_navigator/get_state` report `active` — the mock has neither, so it would hang.
+
+### Bug found in the provided `mock_nav2_server.py`
+| | |
+|---|---|
+| Symptom | `/pause_nav` received and `cancelTask()` called, but the robot continued to waypoints 2 and 3, mission reported **SUCCEEDED**, no `GOAL CANCELED` log; `cancelTask()` blocked 3.9 s |
+| Root cause | `execute_callback` runs a blocking `time.sleep()` loop on the single-threaded `rclpy.spin()` executor → the cancel-request service is never serviced while the goal executes, so `is_cancel_requested` can never become `True`. Same starvation froze the 0.2 s footprint timer during motion |
+| Fix | `ReentrantCallbackGroup` for the action server + footprint timer, `MultiThreadedExecutor(num_threads=4)` |
+| Result | pause received → server `GOAL CANCELED` in **72 ms**, commander result `CANCELED` after **174 ms**; footprint publishes 22 distinct positions during motion (was frozen) |
+
+---
+
 ## Assumptions
 - IMU mounting offset (0.10, 0, 0.05) m relative to `base_link`, identity rotation — not given in the brief.
 - Module B: target lost (no green blob ≥ 300 px) → stop. Safest default; the brief does not specify search behaviour.
 - Module B: video frames are read at 30 Hz by a timer (stand-in for a camera topic subscription).
+- Module C: `base_link` at the geometric centre of the 0.8 × 0.6 m body; forward-only driving (DUBIN). The mock
+  translates the footprint but does not rotate it with heading (mock limitation, not changed).
+- Module C: `map → odom` identity static TF is published only so RViz2 knows the `map` frame (no localization in the mock).
 - `vision_control_starter.py` renamed from `Vision_control_starter.py` (zip) to match the brief.
