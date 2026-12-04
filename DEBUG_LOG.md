@@ -20,6 +20,13 @@
 | A-1 | Predicted that the buggy EKF would print a *"could not obtain transform from imu_link"* warning in the terminal. | `ekf_node` (robot_localization 3.5.5, Humble) printed **nothing** and reported 30 Hz and "functioning properly" in `/diagnostics`. The TF failures only appear in the debug stream. | Ran it and read the console; then re-ran with `-p debug:=true -p debug_out_file:=...` and counted messages (`232× Could not transform measurement into base_footprint. Ignoring...`). |
 | A-2 | First fix raised `sensor_timeout` 0.01 → 0.1 and assumed the rate would stay at 30 Hz. | Rate dropped to **19.96 Hz** with uneven 33/67 ms gaps (std dev 0.0167 s). The original "30 Hz" had been produced by the bug itself: forced predict-only *Sensor timeout!* cycles. | `ros2 topic hz /odometry/filtered` min/max/std-dev, compared with the 64 `Sensor timeout!` lines in the before-debug log. Fixed properly with `predict_to_current_time: true` (verified: 30.000 Hz, std dev 0.00018 s). |
 
+### Module B
+| # | What the AI claimed / did | What actually happened | How it was caught |
+|---|---|---|---|
+| B-1 | Wrote a test harness `cd … && export ROS_DOMAIN_ID=77 && python3 record.py &` and launched the node afterwards. | The recorder received **0 messages** and the override was never seen by the node: the trailing `&` backgrounded the whole `&&` chain in a subshell, so `ROS_DOMAIN_ID` was only exported for the recorder — the two processes were on different DDS domains. | Node log had no "MANUAL OVERRIDE" line and the recorded JSON was empty; re-ran with `export` as a separate statement. |
+| B-2 | First watchdog design: 0.4 s timeout checked at 20 Hz, described as "within 0.5 s". | Measured 450 ms last-frame → zero: compliant but only 50 ms margin, which scheduling jitter during screen recording could exceed. | Recorded `/cmd_vel` arrival times. Lowered timeout to 0.3 s → measured 350 ms. |
+| B-3 | Initial shutdown code called `node.publish_stop()` in `finally` after Ctrl-C. | Ctrl-C produced a `KeyboardInterrupt` traceback inside `destroy_node()` (rclpy had already started shutting down). | Seen in launch output; guarded shutdown with `try/except (Exception, KeyboardInterrupt)` + `rclpy.try_shutdown()`. |
+
 ## 4. How runtime errors were isolated and verified
 
 ### Module A — method
@@ -33,3 +40,11 @@
 5. **Fix one thing at a time and re-measure** (that is how A-2 was found).
 6. **Verify numerically**: max yaw step 0.0067 rad and max position step 0.0134 m between consecutive messages
    (= expected motion in 33 ms → no jumps); EKF yaw matches circle geometry; `view_frames` shows the full tree.
+
+### Module B — method
+1. **Looked at the data before writing control code**: sampled the target centroid every second of the video
+   (x = 140 → 320 (centred 4–7 s) → 602 → 168 → 307 px) to know which segments test the deadband and turn slow-down.
+2. **Black-box test node** (`record.py`, not part of the repo): subscribes `/cmd_vel` with arrival timestamps,
+   publishes `/manual_override` True at t = 5 s and False at t = 7 s, lets the video end.
+3. **Checked each requirement numerically** from the recording: max |v|/|ω|, ω inside deadband, v during hard turns,
+   override latency and all-zero during override, last-frame → zero latency.
