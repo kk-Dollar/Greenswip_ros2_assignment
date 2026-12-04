@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+frames_*.gv
+frames_*.pdf
+log/
+build/
+install/
+*.swp
+.vscode/
+.idea/

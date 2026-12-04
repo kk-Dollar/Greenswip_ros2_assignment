@@ -1,0 +1,48 @@
+# Fixed robot_localization config (original kept as ekf_buggy.yaml for comparison).
+# Changes vs. ekf_buggy.yaml are marked FIX. See README.md / DEBUG_LOG.md for reasoning.
+ekf_filter_node:
+  ros__parameters:
+    frequency: 30.0
+    # FIX: was 0.01 s. Sensors publish every 0.05 s (20 Hz), so a 10 ms timeout
+    # declared every sensor "timed out" between normal messages. ~2x the period.
+    sensor_timeout: 0.1
+    # With sensors at 20 Hz and the filter loop at 30 Hz, the filter only published
+    # on cycles that had new data -> 20 Hz with uneven 33/67 ms gaps. This makes it
+    # predict forward to "now" every cycle, giving a steady 30 Hz output.
+    # (The buggy config only reached 30 Hz because the 10 ms timeout forced a
+    #  predict-only "Sensor timeout!" cycle on most loops.)
+    predict_to_current_time: true
+    two_d_mode: true
+    publish_tf: true
+    print_diagnostics: true
+
+    map_frame: map
+    odom_frame: odom
+    base_link_frame: base_footprint
+    world_frame: odom
+
+    # Config vector order:
+    # [x, y, z, roll, pitch, yaw, vx, vy, vz, vroll, vpitch, vyaw, ax, ay, az]
+
+    # FIX: fuse wheel-odometry *velocities* only (what encoders really measure).
+    # The buggy config also fused x, y and yaw: yaw came from an invalid (0,0,0,0)
+    # quaternion with high confidence and dragged heading to ~0 rad, and fusing
+    # pose + velocity from the same source double-counts the same information.
+    # vy = 0 is fused on purpose: an Ackermann vehicle cannot slide sideways.
+    odom0: /wheel/odom
+    odom0_config: [false, false, false,
+                   false, false, false,
+                   true,  true,  false,
+                   false, false, true,
+                   false, false, false]
+
+    # FIX: IMU contributes yaw rate only. The constant ax = 0.02 m/s^2 contradicts
+    # the constant 0.4 m/s wheel speed and would make velocity drift.
+    # (IMU data was previously discarded entirely: no base_link -> imu_link TF.
+    #  That transform is now published by launch/module_a.launch.py.)
+    imu0: /imu/data
+    imu0_config: [false, false, false,
+                  false, false, false,
+                  false, false, false,
+                  false, false, true,
+                  false, false, false]
